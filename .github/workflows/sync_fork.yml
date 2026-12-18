@@ -1,0 +1,275 @@
+name: Sync Fork (perfect edition)
+
+on:
+  schedule:
+    - cron: "0 16 * * *" # 北京时间 00:00
+
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# 防止多个同步任务同时运行
+concurrency:
+  group: sync-fork-ci
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+
+    steps:
+
+      # ① Checkout ci
+      - name: Checkout ci branch
+        uses: actions/checkout@v4
+        with:
+          ref: ci
+          fetch-depth: 0
+          persist-credentials: true
+
+      # ② Git身份
+      - name: Set git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      # ③ 添加 upstream
+      - name: Add upstream
+        run: |
+          git remote add upstream https://github.com/huangxd-/danmu_api.git || true
+          git fetch upstream main
+
+      # ④ 读取 upstream VERSION + COMMIT
+      - name: Read upstream info
+        id: upstream
+        shell: bash
+        run: |
+          VERSION=$(git show upstream/main:danmu_api/configs/globals.js \
+            | awk -F"'" '/^[[:space:]]*VERSION:[[:space:]]*'\''[^'\'']+'\''/ {print $2; exit}')
+
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: upstream VERSION parse failed"
+            exit 1
+          fi
+
+          COMMIT=$(git rev-parse upstream/main)
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+          echo "UP VERSION=$VERSION"
+          echo "UP COMMIT=$COMMIT"
+
+      # ⑤ 读取当前 ci VERSION + 上次同步的 upstream COMMIT
+      - name: Read local info
+        id: local
+        shell: bash
+        run: |
+          VERSION=$(awk -F"'" \
+            '/^[[:space:]]*VERSION:[[:space:]]*'\''[^'\'']+'\''/ {print $2; exit}' \
+            danmu_api/configs/globals.js)
+
+          if [ -z "$VERSION" ]; then
+            echo "ERROR: local VERSION parse failed"
+            exit 1
+          fi
+
+          COMMIT=$(cat .upstream-sync-commit 2>/dev/null || echo "")
+
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+
+          echo "CI VERSION=$VERSION"
+          echo "LAST UPSTREAM COMMIT=$COMMIT"
+
+      # ⑥ 判断是否变化
+      - name: Decide build
+        id: decide
+        shell: bash
+        run: |
+          if [ \
+            "${{ steps.upstream.outputs.version }}" != "${{ steps.local.outputs.version }}" \
+          ] || [ \
+            "${{ steps.upstream.outputs.commit }}" != "${{ steps.local.outputs.commit }}" \
+          ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "Need sync and build"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "No changes"
+          fi
+
+      # ⑦ 备份 workflows
+      - name: Backup workflows
+        run: |
+          mkdir -p /tmp/workflows_backup
+
+          if [ -d .github/workflows ]; then
+            cp -a .github/workflows /tmp/workflows_backup/
+          fi
+
+      # ⑧ 同步 upstream
+      - name: Hard sync upstream
+        run: |
+          git reset --hard upstream/main
+
+          # 记录真正同步的 upstream commit
+          git rev-parse upstream/main > .upstream-sync-commit
+
+      # ⑨ 恢复 workflows
+      - name: Restore workflows
+        run: |
+          rm -rf .github/workflows
+
+          mkdir -p .github
+
+          if [ -d /tmp/workflows_backup/workflows ]; then
+            cp -a /tmp/workflows_backup/workflows .github/
+          fi
+
+      # ⑩ 创建没有父提交的全新快照
+      - name: Create clean CI commit
+        shell: bash
+        run: |
+          set -e
+
+          echo "Creating clean CI snapshot..."
+
+          # 添加全部文件
+          git add -A
+
+          # 创建 Git Tree
+          TREE=$(git write-tree)
+
+          # 创建没有父提交的根提交
+          NEW_COMMIT=$(echo "Sync upstream main: ${{ steps.upstream.outputs.version }}" \
+            | git commit-tree "$TREE")
+
+          # 更新本地分支引用，不切换工作区
+          git update-ref refs/heads/ci-clean "$NEW_COMMIT"
+
+          # 更新当前 HEAD
+          git update-ref HEAD "$NEW_COMMIT"
+
+          # 验证提交没有父提交
+          PARENTS=$(git rev-list --parents -n 1 HEAD)
+
+          if [ "$PARENTS" != "$(git rev-parse HEAD)" ]; then
+            echo "ERROR: Commit has parent commits!"
+            exit 1
+          fi
+
+          # 验证没有 Merge Commit
+          if [ -n "$(git rev-list --merges HEAD)" ]; then
+            echo "ERROR: Merge commit detected!"
+            exit 1
+          fi
+
+          echo "Clean CI commit created successfully."
+          echo "NEW COMMIT=$NEW_COMMIT"
+
+      # ⑪ 判断是否需要 push
+      - name: Check push
+        id: pushcheck
+        shell: bash
+        run: |
+          LOCAL=$(git rev-parse HEAD)
+
+          REMOTE=$(git ls-remote origin refs/heads/ci | awk '{print $1}')
+
+          echo "LOCAL=$LOCAL"
+          echo "REMOTE=$REMOTE"
+
+          if [ -z "$REMOTE" ]; then
+            echo "ERROR: Remote ci branch not found"
+            exit 1
+          fi
+
+          # 检查远程是否包含 Merge Commit
+          git fetch origin ci
+
+          if [ -n "$(git rev-list --merges origin/ci)" ]; then
+            echo "Remote contains merge commits."
+            echo "push=true" >> "$GITHUB_OUTPUT"
+
+          elif [ "$LOCAL" != "$REMOTE" ]; then
+            echo "New snapshot detected."
+            echo "push=true" >> "$GITHUB_OUTPUT"
+
+          else
+            echo "No changes."
+            echo "push=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ⑫ 推送 ci
+      - name: Push ci
+        if: steps.pushcheck.outputs.push == 'true'
+        shell: bash
+        run: |
+          set -e
+
+          REMOTE=$(git ls-remote origin refs/heads/ci | awk '{print $1}')
+
+          if [ -z "$REMOTE" ]; then
+            echo "ERROR: Cannot read remote ci branch"
+            exit 1
+          fi
+
+          git push \
+            --force-with-lease=refs/heads/ci:$REMOTE \
+            origin HEAD:refs/heads/ci
+
+          echo "CI branch pushed successfully."
+
+      # ⑬ 检查 PAT_TOKEN
+      - name: Check PAT_TOKEN
+        if: steps.decide.outputs.changed == 'true'
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "$PAT_TOKEN" ]; then
+            echo "ERROR: PAT_TOKEN is missing!"
+            echo "Please configure PAT_TOKEN in GitHub Repository Secrets."
+            exit 1
+          fi
+
+          echo "PAT_TOKEN exists."
+
+      # ⑭ 触发 Docker 构建
+      - name: Trigger Docker build
+        if: steps.decide.outputs.changed == 'true'
+        env:
+          PAT_TOKEN: ${{ secrets.PAT_TOKEN }}
+        shell: bash
+        run: |
+          set -e
+
+          if [ -z "$PAT_TOKEN" ]; then
+            echo "ERROR: PAT_TOKEN is missing!"
+            exit 1
+          fi
+
+          echo "Triggering Docker build..."
+
+          HTTP_CODE=$(curl \
+            -sS \
+            -o /tmp/dispatch_response.json \
+            -w "%{http_code}" \
+            -X POST \
+            -H "Authorization: Bearer $PAT_TOKEN" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            https://api.github.com/repos/${{ github.repository }}/dispatches \
+            -d '{"event_type":"build_from_upstream"}')
+
+          echo "HTTP STATUS: $HTTP_CODE"
+
+          if [ "$HTTP_CODE" != "204" ]; then
+            echo "ERROR: Docker build dispatch failed!"
+            cat /tmp/dispatch_response.json
+            exit 1
+          fi
+
+          echo "Docker build triggered successfully!"
